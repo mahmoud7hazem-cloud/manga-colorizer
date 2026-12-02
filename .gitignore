@@ -1,0 +1,18 @@
+# Environments & build artifacts
+.venv/
+.venv_build/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.log
+
+# Manga PDFs, test pages, and local archives
+*.pdf
+pages_bw/
+pages_test/
+drive-download-*.zip
+
+# Model weights & upstream submodule (distribute binaries via Releases)
+models/*.onnx
+manga-colorization-v2/

@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Manga Colorizer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app-shell" class="app-shell">
+    <!-- Persistent Header (hidden only on Boot view) -->
+    <header id="app-header" class="app-header hidden">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="3" width="18" height="18" rx="4" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M12 3.8V20.2" stroke="currentColor" stroke-width="1.6"/>
+            <path d="M12 3.8H17C19 3.8 20.2 5 20.2 7V17C20.2 19 19 20.2 17 20.2H12V3.8Z" fill="#2563EB" fill-opacity="0.18"/>
+            <circle cx="16.2" cy="9.5" r="1.6" fill="#2563EB"/>
+          </svg>
+        </span>
+        <span class="brand-name">Manga Colorizer</span>
+      </div>
+
+      <div class="header-right">
+        <div id="hw-pill" class="hw-pill hw-checking" aria-live="polite">
+          <span class="hw-dot" aria-hidden="true"></span>
+          <span id="hw-pill-text">Checking PC...</span>
+        </div>
+        <button id="btn-open-settings" class="btn btn-ghost" type="button" aria-haspopup="dialog" aria-controls="settings-drawer">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M4 7H14M18 7H20M14 7C14 8.10457 14.8954 9 16 9C17.1046 9 18 8.10457 18 7C18 5.89543 17.1046 5 16 5C14.8954 5 14 5.89543 14 7Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+            <path d="M4 17H6M10 17H20M6 17C6 18.1046 6.89543 19 8 19C9.10457 19 10 18.1046 10 17C10 15.8954 9.10457 15 8 15C6.89543 15 6 15.8954 6 17Z" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
+          </svg>
+          <span>Settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- View 1: Guided Boot Screen -->
+    <main id="view-boot" class="view view-boot">
+      <div class="boot-panel">
+        <div class="boot-hero">
+          <div class="boot-mark" aria-hidden="true">
+            <svg width="36" height="36" viewBox="0 0 24 24" fill="none">
+              <rect x="3" y="3" width="18" height="18" rx="4.5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M12 3.8V20.2" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M12 3.8H16.8C18.9 3.8 20.2 5.1 20.2 7.2V16.8C20.2 18.9 18.9 20.2 16.8 20.2H12V3.8Z" fill="#2563EB" fill-opacity="0.16"/>
+              <circle cx="16.2" cy="9.5" r="1.75" fill="#2563EB"/>
+            </svg>
+          </div>
+          <h1>Manga Colorizer</h1>
+          <p class="boot-subtitle">Getting everything ready on your PC</p>
+        </div>
+
+        <ul class="boot-steps" aria-live="polite">
+          <li id="boot-step-gpu" class="boot-step" data-state="running">
+            <span class="step-icon" aria-hidden="true"></span>
+            <div class="step-copy">
+              <div class="step-title">Checking graphics card</div>
+              <div id="boot-gpu-label" class="step-detail">Detecting hardware...</div>
+            </div>
+          </li>
+          <li id="boot-step-model" class="boot-step" data-state="waiting">
+            <span class="step-icon" aria-hidden="true"></span>
+            <div class="step-copy">
+              <div class="step-title">Loading colorizer model</div>
+              <div id="boot-model-label" class="step-detail">Waiting for hardware check...</div>
+            </div>
+          </li>
+        </ul>
+
+        <div id="boot-error-box" class="boot-error hidden" role="alert">
+          <p id="boot-error-text"></p>
+          <button id="btn-boot-retry" class="btn btn-primary" type="button">Try again</button>
+        </div>
+
+        <div class="boot-actions">
+          <button id="btn-skip-boot" class="btn btn-text" type="button">Open workspace now</button>
+        </div>
+      </div>
+    </main>
+
+    <!-- View 2: Empty Add-Manga Screen -->
+    <main id="view-empty" class="view view-empty hidden">
+      <div class="empty-center">
+        <div id="drop-zone" class="drop-zone" tabindex="0" role="region" aria-label="Add manga files">
+          <div class="drop-illustration" aria-hidden="true">
+            <svg width="44" height="44" viewBox="0 0 24 24" fill="none">
+              <path d="M14 3H7C5.89543 3 5 3.89543 5 5V19C5 20.1046 5.89543 21 7 21H17C18.1046 21 19 20.1046 19 19V8L14 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+              <path d="M14 3V8H19" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>
+              <path d="M12 17V11M12 11L9.5 13.5M12 11L14.5 13.5" stroke="#2563EB" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <h2>Drop your manga here</h2>
+          <p class="drop-desc">Works with PDF volumes, page images (PNG, JPG, WebP), or whole folders.</p>
+          <div class="drop-buttons">
+            <button id="btn-empty-add-files" class="btn btn-primary" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+              </svg>
+              <span>Add Manga Files</span>
+            </button>
+            <button id="btn-empty-add-folder" class="btn btn-secondary" type="button">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M3 7C3 5.89543 3.89543 5 5 5H9.5L11.5 7.5H19C20.1046 7.5 21 8.39543 21 9.5V17.5C21 18.6046 20.1046 19.5 19 19.5H5C3.89543 19.5 3 18.6046 3 17.5V7Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+              </svg>
+              <span>Add Folder</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="empty-options">
+          <div class="option-group">
+            <span class="option-label">Quality</span>
+            <div class="segmented" role="group" aria-label="Coloring quality">
+              <button class="seg-btn" type="button" data-quality="576">Fast</button>
+              <button class="seg-btn active" type="button" data-quality="768">Balanced</button>
+              <button class="seg-btn" type="button" data-quality="1024">High</button>
+            </div>
+          </div>
+
+          <label class="toggle-row">
+            <input id="chk-skip-empty" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-label">Skip already colored files</span>
+          </label>
+        </div>
+      </div>
+    </main>
+
+    <!-- View 3: Active Studio Workspace -->
+    <main id="view-studio" class="view view-studio hidden">
+      <!-- Left Queue Sidebar -->
+      <aside class="studio-sidebar" aria-label="Manga queue">
+        <div class="sidebar-head">
+          <div class="sidebar-title-row">
+            <h2>Queue</h2>
+            <span id="queue-count" class="count-badge">0 files</span>
+          </div>
+          <div class="sidebar-toolbar">
+            <button id="btn-side-add-files" class="btn btn-sm btn-secondary" type="button">+ Files</button>
+            <button id="btn-side-add-folder" class="btn btn-sm btn-secondary" type="button">+ Folder</button>
+            <button id="btn-side-clear" class="btn btn-sm btn-ghost" type="button">Clear</button>
+          </div>
+        </div>
+
+        <ul id="queue-list" class="queue-list" role="listbox" aria-label="Queued manga files"></ul>
+
+        <div class="sidebar-controls">
+          <div class="control-block">
+            <span class="control-label">Quality</span>
+            <div class="segmented segmented-full" role="group" aria-label="Coloring quality">
+              <button class="seg-btn" type="button" data-quality="576">Fast</button>
+              <button class="seg-btn active" type="button" data-quality="768">Balanced</button>
+              <button class="seg-btn" type="button" data-quality="1024">High</button>
+            </div>
+          </div>
+
+          <label class="toggle-row toggle-compact">
+            <input id="chk-skip-studio" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-label">Skip already colored files</span>
+          </label>
+
+          <div class="save-to-row">
+            <div class="save-to-meta">
+              <span class="control-label">Save to</span>
+              <span id="save-to-label" class="save-to-value" title="Same folder as original">Same folder as original</span>
+            </div>
+            <div class="save-to-actions">
+              <button id="btn-change-outdir" class="btn btn-sm btn-secondary" type="button">Change...</button>
+              <button id="btn-reset-outdir" class="btn btn-sm btn-ghost hidden" type="button">Reset</button>
+            </div>
+          </div>
+
+          <button id="btn-primary-run" class="btn btn-primary btn-run" type="button">Colorize Manga</button>
+          <button id="btn-primary-stop" class="btn btn-danger btn-run hidden" type="button">Stop</button>
+        </div>
+      </aside>
+
+      <!-- Right Darkroom Artboard -->
+      <section class="studio-artboard" aria-label="Preview stage">
+        <div class="artboard-topbar">
+          <div id="preview-caption" class="artboard-caption">Select a file to preview</div>
+          <div id="view-mode-switch" class="segmented segmented-dark hidden" role="group" aria-label="Preview layout">
+            <button class="seg-btn active" type="button" data-preview-mode="compare">Compare</button>
+            <button class="seg-btn" type="button" data-preview-mode="split">Side by Side</button>
+          </div>
+        </div>
+
+        <div id="artboard-canvas" class="artboard-canvas">
+          <!-- Single or Compare View -->
+          <div id="compare-stage" class="compare-stage hidden" style="--split: 50%;">
+            <img id="img-orig" class="stage-img stage-img-base" alt="Original black and white manga page" draggable="false" />
+            <img id="img-colored" class="stage-img stage-img-overlay hidden" alt="Colorized manga page" draggable="false" />
+            <span id="tag-orig" class="corner-tag tag-left hidden">Original</span>
+            <span id="tag-colored" class="corner-tag tag-right hidden">Colorized</span>
+            <div id="compare-divider" class="compare-divider hidden" role="slider" tabindex="0" aria-label="Before and after split position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+              <div class="divider-line"></div>
+              <div class="divider-handle" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+                  <path d="M9 18L3 12L9 6M15 6L21 12L15 18" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </div>
+            </div>
+          </div>
+
+          <!-- Side-by-Side View -->
+          <div id="split-stage" class="split-stage hidden">
+            <figure class="split-frame">
+              <figcaption>Original</figcaption>
+              <div class="split-img-box">
+                <img id="split-orig" alt="Original black and white manga page" draggable="false" />
+              </div>
+            </figure>
+            <figure class="split-frame">
+              <figcaption>Colorized</figcaption>
+              <div class="split-img-box">
+                <img id="split-colored" alt="Colorized manga page" draggable="false" />
+              </div>
+            </figure>
+          </div>
+
+          <div id="artboard-empty" class="artboard-empty">
+            <p>Select a file in the queue to preview its first page.</p>
+          </div>
+        </div>
+
+        <footer class="artboard-footer">
+          <div class="progress-stack">
+            <div id="batch-progress-row" class="progress-meta hidden">
+              <span id="batch-progress-text">File 0 of 0</span>
+              <div class="progress-bar progress-bar-thin">
+                <div id="batch-progress-fill" class="progress-fill" style="width: 0%;"></div>
+              </div>
+            </div>
+            <div class="progress-main">
+              <span id="status-text" class="status-text">Ready to colorize.</span>
+              <div id="item-progress-bar" class="progress-bar hidden">
+                <div id="item-progress-fill" class="progress-fill" style="width: 0%;"></div>
+              </div>
+            </div>
+          </div>
+
+          <div id="result-actions" class="result-actions hidden">
+            <button id="btn-open-result" class="btn btn-secondary btn-dark-surface" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M14 5H19V10M19 5L10 14M19 14V18C19 19.1046 18.1046 20 17 20H6C4.89543 20 4 19.1046 4 18V7C4 5.89543 4.89543 5 6 5H10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span>Open Result</span>
+            </button>
+            <button id="btn-show-folder" class="btn btn-secondary btn-dark-surface" type="button">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path d="M3 7C3 5.89543 3.89543 5 5 5H9.5L11.5 7.5H19C20.1046 7.5 21 8.39543 21 9.5V17.5C21 18.6046 20.1046 19.5 19 19.5H5C3.89543 19.5 3 18.6046 3 17.5V7Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+              </svg>
+              <span>Show in Folder</span>
+            </button>
+          </div>
+        </footer>
+      </section>
+    </main>
+
+    <!-- Drop Overlay (for dragging files anywhere on window) -->
+    <div id="global-drop-overlay" class="global-drop-overlay hidden" aria-hidden="true">
+      <div class="global-drop-box">
+        <p>Drop files to add them to your queue</p>
+      </div>
+    </div>
+
+    <!-- Toast Banner -->
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- Slide-Over Settings Drawer -->
+    <div id="drawer-backdrop" class="drawer-backdrop hidden"></div>
+    <aside id="settings-drawer" class="settings-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="drawer-head">
+        <h2 id="settings-title">Settings</h2>
+        <button id="btn-close-settings" class="btn btn-icon" type="button" aria-label="Close settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="field">
+          <label for="set-device">Hardware</label>
+          <select id="set-device">
+            <option value="auto">Auto (Recommended)</option>
+            <option value="cuda">Graphics Card (GPU)</option>
+            <option value="cpu">Processor Only (CPU)</option>
+          </select>
+          <p class="field-hint">Auto uses your graphics card when available for much faster coloring.</p>
+        </div>
+
+        <div class="field">
+          <label for="set-dpi">PDF sharpness (DPI)</label>
+          <select id="set-dpi">
+            <option value="120">120 DPI (Smaller files)</option>
+            <option value="150" selected>150 DPI (Recommended)</option>
+            <option value="200">200 DPI (Sharp)</option>
+            <option value="300">300 DPI (Print crisp, slower)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label class="toggle-row">
+            <input id="set-denoise" type="checkbox" checked />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-label">Clean scan noise</span>
+          </label>
+          <div class="range-row">
+            <input id="set-sigma" type="range" min="0" max="100" step="5" value="25" />
+            <span id="set-sigma-val" class="range-val">25</span>
+          </div>
+          <p class="field-hint">Reduces grainy halftone artifacts on scanned pages.</p>
+        </div>
+
+        <div class="field">
+          <label for="set-pages">Specific PDF pages (optional)</label>
+          <input id="set-pages" type="text" placeholder="All pages (or e.g. 1-5, 10)" />
+          <p class="field-hint">Leave blank to colorize every page in each PDF.</p>
+        </div>
+
+        <div class="field">
+          <label class="toggle-row">
+            <input id="set-stitch" type="checkbox" />
+            <span class="toggle-track" aria-hidden="true"></span>
+            <span class="toggle-label">Also combine folder images into a PDF</span>
+          </label>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
