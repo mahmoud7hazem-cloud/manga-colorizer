@@ -2,11 +2,13 @@
 
 Turn black-and-white manga PDF volumes, single page images, or folders into full color locally on your Windows PC.
 
-## Download & Run (Windows Portable `.exe`)
+## Download & Run (1-Click Windows Installer)
 
-1. Download **`MangaColorizer-Windows-x64.zip`** from the **Releases** page.
-2. Right-click the ZIP and choose **Extract All...**.
-3. Double-click **`MangaColorizer.exe`**.
+1. Download **`MangaColorizer-Setup.exe`** from the **Releases** page.
+2. Double-click **`MangaColorizer-Setup.exe`** — no Python or admin password needed.
+3. Click **Install** (creates Desktop & Start Menu shortcuts and launches **Manga Colorizer**).
+
+*(Prefer a portable ZIP without an installer? Grab `MangaColorizer-Windows-x64.zip` from Releases or build with `--zip`.)*
 
 - Works offline with the AI model built in.
 - Uses **DirectML GPU acceleration** on NVIDIA, AMD, and Intel graphics cards (with automatic CPU fallback).
