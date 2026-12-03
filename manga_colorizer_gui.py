@@ -26,9 +26,12 @@ from typing import Any
 from PIL import Image
 
 from colorize_pipeline import (
+    ARCHIVE_EXTENSIONS,
     BUNDLE_DIR,
+    DOCUMENT_EXTENSIONS,
     IMAGE_EXTENSIONS,
     ROOT_DIR,
+    SUPPORTED_FILE_EXTENSIONS,
     VALID_DPIS,
     VALID_SIZES,
     ColorizeConfig,
@@ -44,7 +47,7 @@ from colorize_pipeline import (
 
 UI_DIR = BUNDLE_DIR / "ui"
 MAX_UPLOAD_BYTES = 512 * 1024 * 1024  # 512 MB cap for drag-and-drop uploads
-ALLOWED_UPLOAD_EXTS = {".pdf"} | IMAGE_EXTENSIONS
+ALLOWED_UPLOAD_EXTS = SUPPORTED_FILE_EXTENSIONS
 
 
 @dataclass
@@ -71,9 +74,14 @@ class QueueItem:
 
 
 def _unique_output_in_dir(
-    target_dir: Path, item: QueueItem, used_paths: set[Path]
+    target_dir: Path,
+    item: QueueItem,
+    used_paths: set[Path],
+    output_format: str = "auto",
 ) -> Path:
-    base_name = default_output_path(item.input_path, item.input_mode).name
+    base_name = default_output_path(
+        item.input_path, item.input_mode, output_format=output_format
+    ).name
     if item.input_mode == "folder":
         base_name = f"{item.input_path.name}_colored"
     candidate = target_dir / base_name
@@ -147,6 +155,7 @@ class AppController:
             "denoise_sigma": 25,
             "page_range": "",
             "stitch_folder_pdf": False,
+            "output_format": "auto",
         }
 
         self.boot: dict[str, Any] = {
@@ -378,8 +387,9 @@ class AppController:
             if item.input_mode == "image" and item.output_path.is_file():
                 with Image.open(item.output_path) as im:
                     colored_bytes = _encode_preview_png(im)
-            elif item.input_mode == "pdf" and item.output_path.is_file():
-                _, col_img = inspect_input(item.output_path, "pdf")
+            elif item.input_mode in ("pdf", "cbz") and item.output_path.is_file():
+                out_mode = infer_input_mode(item.output_path)
+                _, col_img = inspect_input(item.output_path, out_mode)
                 if col_img is not None:
                     colored_bytes = _encode_preview_png(col_img)
             elif item.input_mode == "folder" and item.output_path.is_dir():
@@ -434,16 +444,20 @@ class AppController:
 
                 self._item_seq += 1
                 item_id = f"q_{self._item_seq}"
+                out_fmt = self.settings["output_format"]
                 temp_item = QueueItem(
                     id=item_id,
                     input_path=path,
                     input_mode=mode,
-                    output_path=default_output_path(path, mode),
+                    output_path=default_output_path(path, mode, output_format=out_fmt),
                     meta=meta,
                 )
                 if self.batch_output_dir:
                     temp_item.output_path = _unique_output_in_dir(
-                        Path(self.batch_output_dir), temp_item, used_outputs
+                        Path(self.batch_output_dir),
+                        temp_item,
+                        used_outputs,
+                        output_format=out_fmt,
                     )
                 used_outputs.add(temp_item.output_path.resolve())
                 self.known_output_paths.add(temp_item.output_path.resolve())
@@ -569,10 +583,13 @@ class AppController:
         with self._lock:
             if self.is_running:
                 raise RuntimeError("Cannot change output folder while running.")
+            out_fmt = self.settings["output_format"]
             if not cleaned:
                 self.batch_output_dir = ""
                 for it in self.queue_items:
-                    it.output_path = default_output_path(it.input_path, it.input_mode)
+                    it.output_path = default_output_path(
+                        it.input_path, it.input_mode, output_format=out_fmt
+                    )
                     self.known_output_paths.add(it.output_path.resolve())
             else:
                 target = Path(cleaned)
@@ -580,13 +597,42 @@ class AppController:
                 self.batch_output_dir = str(target)
                 used: set[Path] = set()
                 for it in self.queue_items:
-                    out = _unique_output_in_dir(target, it, used)
+                    out = _unique_output_in_dir(
+                        target, it, used, output_format=out_fmt
+                    )
                     it.output_path = out
                     used.add(out.resolve())
                     self.known_output_paths.add(out.resolve())
             self._emit_queue_locked()
             return {
                 "batch_output_dir": self.batch_output_dir,
+                "queue": [it.to_dict() for it in self.queue_items],
+            }
+
+    def set_output_format(self, fmt: str) -> dict[str, Any]:
+        if fmt not in ("auto", "pdf", "cbz"):
+            raise ValueError("Output format must be 'auto', 'pdf', or 'cbz'.")
+        with self._lock:
+            if self.is_running:
+                raise RuntimeError("Cannot change output format while running.")
+            self.settings["output_format"] = fmt
+            if self.batch_output_dir:
+                target = Path(self.batch_output_dir)
+                used: set[Path] = set()
+                for it in self.queue_items:
+                    out = _unique_output_in_dir(target, it, used, output_format=fmt)
+                    it.output_path = out
+                    used.add(out.resolve())
+                    self.known_output_paths.add(out.resolve())
+            else:
+                for it in self.queue_items:
+                    it.output_path = default_output_path(
+                        it.input_path, it.input_mode, output_format=fmt
+                    )
+                    self.known_output_paths.add(it.output_path.resolve())
+            self._emit_queue_locked()
+            return {
+                "output_format": fmt,
                 "queue": [it.to_dict() for it in self.queue_items],
             }
 
@@ -613,6 +659,10 @@ class AppController:
         if device not in ("auto", "cuda", "cpu"):
             raise ValueError("Device must be 'auto', 'cuda', or 'cpu'.")
 
+        out_fmt = str(merged.get("output_format", "auto"))
+        if out_fmt not in ("auto", "pdf", "cbz"):
+            raise ValueError("Output format must be 'auto', 'pdf', or 'cbz'.")
+
         return {
             "quality_size": size,
             "skip_completed": bool(merged.get("skip_completed", True)),
@@ -622,6 +672,7 @@ class AppController:
             "denoise_sigma": sigma,
             "page_range": str(merged.get("page_range", "")).strip(),
             "stitch_folder_pdf": bool(merged.get("stitch_folder_pdf", False)),
+            "output_format": out_fmt,
         }
 
     def start_job(self, raw_settings: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -638,19 +689,38 @@ class AppController:
             for it in self.queue_items:
                 it.status = "Waiting"
                 it.status_kind = "ready"
-                self.known_output_paths.add(it.output_path.resolve())
+                out_path = it.output_path
+                if it.input_mode in ("pdf", "cbz"):
+                    expected_ext = (
+                        ".cbz"
+                        if validated["output_format"] == "cbz"
+                        else (
+                            ".pdf"
+                            if validated["output_format"] == "pdf"
+                            else (".cbz" if it.input_mode == "cbz" else ".pdf")
+                        )
+                    )
+                    if out_path.suffix.lower() != expected_ext:
+                        out_path = out_path.with_suffix(expected_ext)
+                        it.output_path = out_path
+                self.known_output_paths.add(out_path.resolve())
                 configs.append(
                     ColorizeConfig(
                         input_path=it.input_path,
                         input_mode=it.input_mode,
-                        output_path=it.output_path,
+                        output_path=out_path,
                         device=validated["device"],
                         size=validated["quality_size"],
                         denoise=validated["denoise"],
                         denoise_sigma=validated["denoise_sigma"],
                         dpi=validated["dpi"],
-                        page_range=validated["page_range"] if it.input_mode == "pdf" else "",
+                        page_range=(
+                            validated["page_range"]
+                            if it.input_mode in ("pdf", "cbz")
+                            else ""
+                        ),
                         stitch_folder_pdf=validated["stitch_folder_pdf"],
+                        output_format=validated["output_format"],
                     )
                 )
 
@@ -940,15 +1010,20 @@ class AppController:
     def pick_files(self) -> dict[str, Any]:
         selected = self._run_tk_dialog(
             lambda fd: fd.askopenfilenames(
-                title="Select Manga PDFs or Page Images",
+                title="Select Manga Files (PDF, CBZ, CBR, EPUB, Images)",
                 initialdir=str(ROOT_DIR),
                 filetypes=[
                     (
-                        "Manga files (PDF & Images)",
-                        "*.pdf *.png *.jpg *.jpeg *.webp *.bmp",
+                        "All Manga Files",
+                        "*.pdf *.cbz *.cbr *.cb7 *.cbt *.zip *.epub *.xps "
+                        "*.png *.jpg *.jpeg *.jfif *.webp *.bmp *.tif *.tiff *.gif *.avif *.jp2",
                     ),
-                    ("PDF files", "*.pdf"),
-                    ("Image files", "*.png *.jpg *.jpeg *.webp *.bmp"),
+                    ("Comic Archives (CBZ, CBR, CB7, CBT, ZIP)", "*.cbz *.cbr *.cb7 *.cbt *.zip"),
+                    ("PDF, EPUB & XPS", "*.pdf *.epub *.xps"),
+                    (
+                        "Image Files",
+                        "*.png *.jpg *.jpeg *.jfif *.webp *.bmp *.tif *.tiff *.gif *.avif *.jp2",
+                    ),
                     ("All files", "*.*"),
                 ],
             )
@@ -960,7 +1035,7 @@ class AppController:
     def pick_folder(self) -> dict[str, Any]:
         folder = self._run_tk_dialog(
             lambda fd: fd.askdirectory(
-                title="Select Folder of Manga Pages or PDFs",
+                title="Select Folder of Manga Pages, PDFs, or CBZs",
                 initialdir=str(ROOT_DIR),
             )
         )
@@ -971,16 +1046,17 @@ class AppController:
         if list_folder_images(folder_path):
             return self.add_paths([folder_path], explicit_mode="folder")
 
-        pdfs = sorted(
-            (p for p in folder_path.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+        book_exts = DOCUMENT_EXTENSIONS | ARCHIVE_EXTENSIONS
+        books = sorted(
+            (p for p in folder_path.iterdir() if p.is_file() and p.suffix.lower() in book_exts),
             key=natural_sort_key,
         )
-        if pdfs:
-            return self.add_paths(pdfs, explicit_mode="pdf")
+        if books:
+            return self.add_paths(books)
 
         return {
             "added": 0,
-            "message": "No manga PDFs or supported images (.png, .jpg, .webp, .bmp) found in that folder.",
+            "message": "No supported manga archives, PDFs, or images found in that folder.",
         }
 
     def pick_output_directory(self) -> dict[str, Any]:
@@ -1303,6 +1379,12 @@ class MangaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, res)
                 return
 
+            if path == "/api/output-format":
+                body = self._read_json_body()
+                res = self.controller.set_output_format(str(body.get("output_format", "auto")))
+                self._send_json(HTTPStatus.OK, res)
+                return
+
             if path == "/api/start":
                 body = self._read_json_body()
                 res = self.controller.start_job(body.get("settings"))
@@ -1363,7 +1445,9 @@ class MangaRequestHandler(BaseHTTPRequestHandler):
         safe_name = Path(raw_name).name or "upload.png"
         ext = Path(safe_name).suffix.lower()
         if ext not in ALLOWED_UPLOAD_EXTS:
-            raise ValueError(f"Unsupported file type '{ext}'. Use PDF, PNG, JPG, WebP, or BMP.")
+            raise ValueError(
+                f"Unsupported file type '{ext}'. Use PDF, CBZ, CBR, CB7, CBT, EPUB, ZIP, PNG, JPG, WebP, AVIF, TIFF, GIF, or BMP."
+            )
 
         dest = self.controller.upload_dir / safe_name
         if dest.exists():

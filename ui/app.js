@@ -18,6 +18,7 @@ const state = {
     denoise_sigma: 25,
     page_range: "",
     stitch_folder_pdf: false,
+    output_format: "auto",
   },
 };
 
@@ -155,6 +156,9 @@ function fileIconSvg(mode) {
   if (mode === "image") {
     return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" stroke="currentColor" stroke-width="1.7"/><circle cx="8.5" cy="9.5" r="1.4" fill="currentColor"/><path d="M20.5 16L16 11.5L9.5 18" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   }
+  if (mode === "cbz") {
+    return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="4" y="4" width="16" height="16" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M9 4V20M12 8.5H16M12 12H16" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`;
+  }
   return `<svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M14 3.5H7C5.89543 3.5 5 4.39543 5 5.5V18.5C5 19.6046 5.89543 20.5 7 20.5H17C18.1046 20.5 19 19.6046 19 18.5V8.5L14 3.5Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M14 3.5V8.5H19" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>`;
 }
 
@@ -248,9 +252,10 @@ function syncSettingsUI() {
   $("set-sigma-val").textContent = String(s.denoise_sigma ?? 25);
   $("set-sigma").disabled = !s.denoise || state.is_running;
   $("set-pages").value = s.page_range || "";
+  $("set-output-format").value = s.output_format || "auto";
   $("set-stitch").checked = !!s.stitch_folder_pdf;
 
-  ["set-device", "set-dpi", "set-denoise", "set-pages", "set-stitch"].forEach((id) => {
+  ["set-device", "set-dpi", "set-denoise", "set-pages", "set-output-format", "set-stitch"].forEach((id) => {
     $(id).disabled = state.is_running;
   });
 
@@ -530,6 +535,10 @@ function setupListeners() {
     $("set-sigma-val").textContent = e.target.value;
   });
   $("set-pages").addEventListener("input", (e) => { state.settings.page_range = e.target.value; });
+  $("set-output-format").addEventListener("change", (e) => {
+    state.settings.output_format = e.target.value;
+    apiPost("/api/output-format", { output_format: e.target.value }).catch((err) => showToast(err.message));
+  });
   $("set-stitch").addEventListener("change", (e) => { state.settings.stitch_folder_pdf = e.target.checked; });
 
   // Run & Stop

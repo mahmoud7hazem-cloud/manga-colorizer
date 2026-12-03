@@ -93,7 +93,7 @@
             </svg>
           </div>
           <h2>Drop your manga here</h2>
-          <p class="drop-desc">Works with PDF volumes, page images (PNG, JPG, WebP), or whole folders.</p>
+          <p class="drop-desc">Works with PDF, CBZ, CBR, EPUB, ZIP, page images, or folders.</p>
           <div class="drop-buttons">
             <button id="btn-empty-add-files" class="btn btn-primary" type="button">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -318,9 +318,19 @@
         </div>
 
         <div class="field">
-          <label for="set-pages">Specific PDF pages (optional)</label>
+          <label for="set-output-format">Output format for books</label>
+          <select id="set-output-format">
+            <option value="auto">Same as input (Recommended)</option>
+            <option value="pdf">PDF (.pdf)</option>
+            <option value="cbz">Comic Archive (.cbz)</option>
+          </select>
+          <p class="field-hint">Choose whether PDFs, CBZs, or CBRs save as PDF or CBZ.</p>
+        </div>
+
+        <div class="field">
+          <label for="set-pages">Specific pages (optional)</label>
           <input id="set-pages" type="text" placeholder="All pages (or e.g. 1-5, 10)" />
-          <p class="field-hint">Leave blank to colorize every page in each PDF.</p>
+          <p class="field-hint">Leave blank to colorize every page in each book or archive.</p>
         </div>
 
         <div class="field">

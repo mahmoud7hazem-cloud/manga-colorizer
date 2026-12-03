@@ -5,11 +5,13 @@ import json
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +27,8 @@ from colorize_pipeline import (
     default_output_path,
     detect_device_info,
     infer_input_mode,
+    inspect_input,
+    is_complete_cbz,
     is_complete_output,
     is_complete_pdf,
     list_folder_images,
@@ -86,11 +90,23 @@ def test_unit_helpers() -> None:
     assert_raises(ValueError, parse_page_range, "1-", 5)
 
     assert default_output_path(Path("a/vol1.pdf"), "pdf") == Path("a/vol1_colored.pdf")
+    assert default_output_path(Path("a/vol1.pdf"), "pdf", "cbz") == Path("a/vol1_colored.cbz")
+    assert default_output_path(Path("a/vol1.cbz"), "cbz") == Path("a/vol1_colored.cbz")
+    assert default_output_path(Path("a/vol1.cbz"), "cbz", "pdf") == Path("a/vol1_colored.pdf")
     assert default_output_path(Path("a/p1.jpg"), "image") == Path("a/p1_colorized.png")
     assert default_output_path(Path("a/pages"), "folder") == Path("a/pages/colorization")
 
     assert infer_input_mode(Path("a/vol1.PDF")) == "pdf"
+    assert infer_input_mode(Path("a/ch1.EPUB")) == "pdf"
+    assert infer_input_mode(Path("a/vol1.cbz")) == "cbz"
+    assert infer_input_mode(Path("a/vol1.CBR")) == "cbz"
+    assert infer_input_mode(Path("a/vol1.cb7")) == "cbz"
+    assert infer_input_mode(Path("a/vol1.cbt")) == "cbz"
+    assert infer_input_mode(Path("a/vol1.zip")) == "cbz"
     assert infer_input_mode(Path("a/page1.png")) == "image"
+    assert infer_input_mode(Path("a/page1.webp")) == "image"
+    assert infer_input_mode(Path("a/page1.avif")) == "image"
+    assert infer_input_mode(Path("a/page1.tiff")) == "image"
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
@@ -130,6 +146,23 @@ def test_unit_helpers() -> None:
         assert "×" in quick_inspect_input(out_img, "image")
         assert is_complete_output(
             ColorizeConfig(input_path=sample_img, input_mode="image", output_path=out_img)
+        )[0]
+
+        in_cbz = tmp / "in.cbz"
+        out_cbz = tmp / "out.cbz"
+        with zipfile.ZipFile(in_cbz, "w") as zf:
+            zf.write(sample_img, arcname="ch1/page_01.png")
+            zf.write(sample_img, arcname="ch1/page_02.png")
+            zf.writestr("__MACOSX/._junk.png", b"macjunk")
+        shutil.copy2(in_cbz, out_cbz)
+        assert quick_inspect_input(in_cbz, "cbz") == "2 pages"
+        assert is_complete_cbz(out_cbz, 2)
+        assert not is_complete_cbz(out_cbz, 3)
+        assert is_complete_output(
+            ColorizeConfig(input_path=in_cbz, input_mode="cbz", output_path=out_cbz)
+        )[0]
+        assert not is_complete_output(
+            ColorizeConfig(input_path=in_cbz, input_mode="cbz", output_path=out_cbz, page_range="1")
         )[0]
 
 
@@ -292,7 +325,145 @@ def test_end_to_end_pipeline() -> None:
         summary3 = engine.run_batch(batch_cfgs, threading.Event(), lambda _e: None, skip_completed=True)
         assert summary3["completed"] == 1 and summary3["skipped"] == 1, summary3
 
-        # 5. ONNX backend verification (when exported models are present)
+        # 5. CBZ + ComicInfo + __MACOSX filtering + cancel + resumable skip + cross-format
+        in_cbz = tmp / "manga_ch1.cbz"
+        with zipfile.ZipFile(in_cbz, "w") as zf:
+            zf.write(p1, arcname="vol1/02.png")
+            zf.write(p2, arcname="vol1/10.png")
+            zf.writestr("__MACOSX/._02.png", b"bad")
+            zf.writestr("ComicInfo.xml", "<ComicInfo><Title>Test</Title></ComicInfo>")
+
+        cbz_sum, cbz_prev = inspect_input(in_cbz, "cbz")
+        assert "2 pages" in cbz_sum and cbz_prev is not None
+
+        cancel_cbz_out = tmp / "cancel_out.cbz"
+        cancel_cbz_ev = threading.Event()
+        cancel_cbz_ev.set()
+        assert (
+            engine.run_job(
+                ColorizeConfig(
+                    input_path=in_cbz,
+                    input_mode="cbz",
+                    output_path=cancel_cbz_out,
+                    device=device,
+                    size=576,
+                ),
+                cancel_cbz_ev,
+                lambda _e: None,
+            )
+            is None
+        )
+        assert not cancel_cbz_out.exists()
+        assert not cancel_cbz_out.with_name("cancel_out.tmp.cbz").exists()
+
+        cbz_out = tmp / "manga_ch1_colored.cbz"
+        engine.run_job(
+            ColorizeConfig(
+                input_path=in_cbz,
+                input_mode="cbz",
+                output_path=cbz_out,
+                device=device,
+                size=576,
+            ),
+            threading.Event(),
+            lambda _e: None,
+        )
+        assert is_complete_cbz(cbz_out, 2)
+        with zipfile.ZipFile(cbz_out, "r") as zf:
+            names = zf.namelist()
+            assert "ComicInfo.xml" in names
+            assert "page_0001.png" in names and "page_0002.png" in names
+            with Image.open(zf.open("page_0001.png")) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.int16)
+                assert np.abs(arr[:, :, 0] - arr[:, :, 2]).mean() > 1.0
+
+        # Resumable skip on CBZ
+        cbz_skip_evs: list[dict] = []
+        cbz_batch_res = engine.run_batch(
+            [
+                ColorizeConfig(
+                    input_path=in_cbz,
+                    input_mode="cbz",
+                    output_path=cbz_out,
+                    device=device,
+                    size=576,
+                )
+            ],
+            threading.Event(),
+            cbz_skip_evs.append,
+            skip_completed=True,
+        )
+        assert cbz_batch_res["skipped"] == 1 and cbz_batch_res["completed"] == 0
+
+        # Cross-format conversion: CBZ -> PDF and PDF -> CBZ
+        cbz_to_pdf = tmp / "converted.pdf"
+        engine.run_job(
+            ColorizeConfig(
+                input_path=in_cbz,
+                input_mode="cbz",
+                output_path=cbz_to_pdf,
+                device=device,
+                size=576,
+                page_range="1",
+            ),
+            threading.Event(),
+            lambda _e: None,
+        )
+        assert is_complete_pdf(cbz_to_pdf, 1)
+
+        pdf_to_cbz = tmp / "converted.cbz"
+        engine.run_job(
+            ColorizeConfig(
+                input_path=in_pdf,
+                input_mode="pdf",
+                output_path=pdf_to_cbz,
+                device=device,
+                size=576,
+                dpi=120,
+                page_range="1",
+            ),
+            threading.Event(),
+            lambda _e: None,
+        )
+        assert is_complete_cbz(pdf_to_cbz, 1)
+
+        # CBT (TAR comic archive) -> CBZ
+        in_cbt = tmp / "archive.cbt"
+        with tarfile.open(in_cbt, "w") as tf:
+            tf.add(p1, arcname="01.png")
+        cbt_out = tmp / "archive_colored.cbz"
+        engine.run_job(
+            ColorizeConfig(
+                input_path=in_cbt,
+                input_mode="cbz",
+                output_path=cbt_out,
+                device=device,
+                size=576,
+            ),
+            threading.Event(),
+            lambda _e: None,
+        )
+        assert is_complete_cbz(cbt_out, 1)
+
+        # Extended image format (.webp) -> _colorized.png
+        webp_in = tmp / "page.webp"
+        with Image.open(p1) as im:
+            im.save(webp_in, format="WEBP")
+        webp_out = tmp / "page_colorized.png"
+        engine.run_job(
+            ColorizeConfig(
+                input_path=webp_in,
+                input_mode="image",
+                output_path=webp_out,
+                device=device,
+                size=576,
+            ),
+            threading.Event(),
+            lambda _e: None,
+        )
+        assert webp_out.is_file()
+
+        # 6. ONNX backend verification (when exported models are present)
         if ONNX_GENERATOR_PATH.is_file() and ONNX_DENOISER_PATH.is_file():
             onnx_engine = ColorizerEngine(backend="onnx")
             onnx_out = tmp / "onnx_page1.png"
@@ -454,6 +625,45 @@ def test_web_server_api() -> None:
 
             _, clr = post_json("/api/queue/clear")
             assert clr["queue"] == []
+
+            # 9. CBZ add + output-format switch + preview + colorize via HTTP
+            cbz_in = tmp / "web_ch1.cbz"
+            with zipfile.ZipFile(cbz_in, "w") as zf:
+                zf.write(p1, arcname="001.png")
+            _, add_cbz = post_json("/api/add-paths", {"paths": [str(cbz_in)]})
+            assert add_cbz["added"] == 1
+            assert add_cbz["queue"][0]["input_mode"] == "cbz"
+            assert Path(add_cbz["queue"][0]["output_path"]).suffix == ".cbz"
+
+            _, fmt_res = post_json("/api/output-format", {"output_format": "pdf"})
+            assert Path(fmt_res["queue"][0]["output_path"]).suffix == ".pdf"
+            _, fmt_res2 = post_json("/api/output-format", {"output_format": "auto"})
+            assert Path(fmt_res2["queue"][0]["output_path"]).suffix == ".cbz"
+
+            with opener.open(f"{base}/api/preview/original") as resp:
+                assert resp.status == 200 and resp.read().startswith(b"\x89PNG")
+
+            post_json(
+                "/api/start",
+                {
+                    "settings": {
+                        "quality_size": 576,
+                        "skip_completed": False,
+                        "output_format": "auto",
+                    }
+                },
+            )
+            deadline = time.monotonic() + 45.0
+            while time.monotonic() < deadline:
+                with opener.open(f"{base}/api/state") as resp:
+                    st = json.loads(resp.read().decode("utf-8"))
+                    if not st["is_running"]:
+                        break
+                time.sleep(0.15)
+            else:
+                raise AssertionError("CBZ web job did not finish within 45s")
+
+            assert is_complete_cbz(out_dir / "web_ch1_colored.cbz", 1)
     finally:
         controller.cleanup()
         server.shutdown()

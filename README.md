@@ -1,6 +1,6 @@
 # Manga Colorizer
 
-Colorize black-and-white manga PDF volumes, page images, or folders into full color directly on your Windows PC — completely offline, with no setup or coding required.
+Colorize black-and-white manga PDFs, CBZ/CBR/CB7/CBT comic archives, EPUBs, page images, or folders into full color directly on your Windows PC — completely offline, with no setup or coding required.
 
 ### **[Download for Windows (`MangaColorizer-Setup.exe`)](https://github.com/mahmoud7hazem-cloud/manga-colorizer/releases/latest/download/MangaColorizer-Setup.exe)**
 
@@ -15,7 +15,7 @@ Colorize black-and-white manga PDF volumes, page images, or folders into full co
 2. **Click Install**
    - No admin password or Python needed. Adds a **Manga Colorizer** icon to your Desktop and Start Menu, and opens automatically.
 3. **Drop your manga & click Colorize Manga**
-   - Works with **PDF volumes**, **single page images** (`PNG`, `JPG`, `WebP`, `BMP`), or **whole folders**.
+   - Works with **PDF, CBZ, CBR, CB7, CBT, EPUB, XPS, ZIP**, **page images** (`PNG`, `JPG`, `WebP`, `AVIF`, `TIFF`, `GIF`, `BMP`), or **whole folders** (and lets you convert **PDF ↔ CBZ** in Settings).
    - Drag the **Before / After slider** live while pages finish, and pause or resume anytime with **Skip already colored files**.
 
 ---

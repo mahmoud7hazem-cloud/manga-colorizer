@@ -1,5 +1,5 @@
 #define MyAppName "Manga Colorizer"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Mahmoud Hazem"
 #define MyAppURL "https://github.com/mahmoud7hazem-cloud/manga-colorizer"
 #define MyAppExeName "MangaColorizer.exe"

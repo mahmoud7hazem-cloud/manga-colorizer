@@ -4,12 +4,17 @@ import importlib.util
 import io
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tarfile
+import tempfile
 import threading
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from PIL import Image
 
@@ -32,7 +37,29 @@ ONNX_MODELS_DIR = (
 ONNX_GENERATOR_PATH = ONNX_MODELS_DIR / "generator.onnx"
 ONNX_DENOISER_PATH = ONNX_MODELS_DIR / "denoiser.onnx"
 
-IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMAGE_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".jfif",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".gif",
+    ".avif",
+    ".jp2",
+    ".ppm",
+}
+DOCUMENT_EXTENSIONS = {".pdf", ".epub", ".xps"}
+ZIP_ARCHIVE_EXTENSIONS = {".cbz", ".zip"}
+TAR_ARCHIVE_EXTENSIONS = {".cbt", ".tar"}
+EXT_ARCHIVE_EXTENSIONS = {".cbr", ".cb7", ".rar", ".7z"}
+ARCHIVE_EXTENSIONS = (
+    ZIP_ARCHIVE_EXTENSIONS | TAR_ARCHIVE_EXTENSIONS | EXT_ARCHIVE_EXTENSIONS
+)
+SUPPORTED_FILE_EXTENSIONS = DOCUMENT_EXTENSIONS | ARCHIVE_EXTENSIONS | IMAGE_EXTENSIONS
+
 VALID_SIZES = (576, 768, 1024)
 VALID_DPIS = (120, 150, 200, 300)
 
@@ -114,7 +141,7 @@ def _detect_windows_gpu_name() -> str:
 @dataclass(slots=True)
 class ColorizeConfig:
     input_path: Path
-    input_mode: str  # "pdf" | "image" | "folder"
+    input_mode: str  # "pdf" | "cbz" | "image" | "folder"
     output_path: Path
     device: str = "cuda"
     size: int = 576
@@ -123,6 +150,7 @@ class ColorizeConfig:
     dpi: int = 150
     page_range: str = ""
     stitch_folder_pdf: bool = False
+    output_format: str = "auto"  # "auto" | "pdf" | "cbz"
 
 
 def detect_device_info() -> tuple[bool, str]:
@@ -146,19 +174,183 @@ def detect_device_info() -> tuple[bool, str]:
     return False, "CPU"
 
 
-def natural_sort_key(path: Path) -> list[int | str]:
-    """Sort key that orders embedded numbers numerically (page_2 < page_10)."""
-    parts = _NATURAL_CHUNK_RE.split(path.name.lower())
+def natural_sort_str_key(text: str) -> list[int | str]:
+    """Sort key that orders embedded numbers numerically ('ch2/p2' < 'ch10/p10')."""
+    parts = _NATURAL_CHUNK_RE.split(text.lower())
     return [int(p) if p.isdigit() else p for p in parts]
 
 
+def natural_sort_key(path: Path) -> list[int | str]:
+    """Sort key that orders embedded numbers numerically (page_2 < page_10)."""
+    return natural_sort_str_key(path.name)
+
+
 def infer_input_mode(path: Path) -> str:
-    """Infer 'folder', 'pdf', or 'image' from a filesystem path."""
+    """Infer 'folder', 'pdf' (PDF/EPUB/XPS), 'cbz' (CBZ/CBR/CB7/CBT/ZIP), or 'image'."""
     if path.is_dir():
         return "folder"
-    if path.suffix.lower() == ".pdf":
+    ext = path.suffix.lower()
+    if ext in DOCUMENT_EXTENSIONS:
         return "pdf"
+    if ext in ARCHIVE_EXTENSIONS:
+        return "cbz"
     return "image"
+
+
+def _is_archive_image_member(name: str) -> bool:
+    norm = name.replace("\\", "/").strip("/")
+    if not norm or name.endswith(("/", "\\")):
+        return False
+    parts = norm.split("/")
+    if any(part == "__MACOSX" or part.startswith(".") for part in parts):
+        return False
+    return Path(parts[-1]).suffix.lower() in IMAGE_EXTENSIONS
+
+
+def _is_comicinfo_member(name: str) -> bool:
+    norm = name.replace("\\", "/").strip("/")
+    if not norm:
+        return False
+    parts = norm.split("/")
+    if "__MACOSX" in parts:
+        return False
+    return parts[-1].lower() == "comicinfo.xml"
+
+
+def _list_archive_image_names(archive_path: Path) -> list[str]:
+    ext = archive_path.suffix.lower()
+    if ext in ZIP_ARCHIVE_EXTENSIONS:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            names = [
+                info.filename
+                for info in zf.infolist()
+                if not info.is_dir() and _is_archive_image_member(info.filename)
+            ]
+        return sorted(names, key=natural_sort_str_key)
+
+    if ext in TAR_ARCHIVE_EXTENSIONS:
+        with tarfile.open(archive_path, "r:*") as tf:
+            names = [
+                m.name
+                for m in tf.getmembers()
+                if m.isfile() and _is_archive_image_member(m.name)
+            ]
+        return sorted(names, key=natural_sort_str_key)
+
+    raise ValueError(f"Direct listing not supported for {archive_path.suffix}")
+
+
+def _find_external_archivers(ext: str) -> list[tuple[str, str]]:
+    candidates: list[tuple[str, str]] = []
+    seven_z_paths = [
+        shutil.which("7z"),
+        r"C:\Program Files\7-Zip\7z.exe",
+        r"C:\Program Files (x86)\7-Zip\7z.exe",
+    ]
+    for p in seven_z_paths:
+        if p and Path(p).is_file():
+            candidates.append(("7z", str(p)))
+            break
+
+    if ext in (".cbr", ".rar"):
+        unrar_paths = [
+            shutil.which("unrar"),
+            r"C:\Program Files\WinRAR\UnRAR.exe",
+            r"C:\Program Files (x86)\WinRAR\UnRAR.exe",
+        ]
+        for p in unrar_paths:
+            if p and Path(p).is_file():
+                candidates.append(("unrar", str(p)))
+                break
+
+    tar_bin = shutil.which("tar")
+    if tar_bin:
+        candidates.append(("tar", tar_bin))
+    return candidates
+
+
+def _extract_external_archive(
+    archive_path: Path, dest_dir: Path
+) -> tuple[list[Path], bytes | None]:
+    ext = archive_path.suffix.lower()
+    tools = _find_external_archivers(ext)
+    if not tools:
+        raise RuntimeError(
+            f"No extractor found for {archive_path.name}. Install 7-Zip or convert to .cbz."
+        )
+
+    creation_flags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    )
+    last_err = ""
+    extracted_ok = False
+    for kind, exe in tools:
+        for existing in dest_dir.iterdir():
+            if existing.is_dir():
+                shutil.rmtree(existing, ignore_errors=True)
+            else:
+                existing.unlink(missing_ok=True)
+
+        if kind == "7z":
+            cmd = [exe, "x", "-y", f"-o{dest_dir}", str(archive_path)]
+        elif kind == "unrar":
+            cmd = [exe, "x", "-o+", "-y", str(archive_path), str(dest_dir)]
+        else:
+            cmd = [exe, "-xf", str(archive_path), "-C", str(dest_dir)]
+
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            creationflags=creation_flags,
+        )
+        if proc.returncode == 0:
+            extracted_ok = True
+            break
+        last_err = (proc.stderr or proc.stdout or "").strip()
+
+    if not extracted_ok:
+        raise RuntimeError(
+            f"Could not extract {archive_path.name}. If this is a RAR5 .cbr file, "
+            f"install 7-Zip or convert it to .cbz.\n{last_err}".strip()
+        )
+
+    dest_resolved = dest_dir.resolve()
+    image_files: list[Path] = []
+    comicinfo_bytes: bytes | None = None
+
+    for item in dest_dir.rglob("*"):
+        if not item.is_file():
+            continue
+        resolved = item.resolve()
+        if not resolved.is_relative_to(dest_resolved):
+            continue
+        rel = str(item.relative_to(dest_dir))
+        if _is_comicinfo_member(rel) and comicinfo_bytes is None:
+            comicinfo_bytes = item.read_bytes()
+        elif _is_archive_image_member(rel):
+            image_files.append(item)
+
+    image_files.sort(key=lambda p: natural_sort_str_key(str(p.relative_to(dest_dir))))
+    return image_files, comicinfo_bytes
+
+
+def _read_archive_member_pil(archive_path: Path, member_name: str) -> Image.Image:
+    ext = archive_path.suffix.lower()
+    if ext in ZIP_ARCHIVE_EXTENSIONS:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            raw = zf.read(member_name)
+    elif ext in TAR_ARCHIVE_EXTENSIONS:
+        with tarfile.open(archive_path, "r:*") as tf:
+            fobj = tf.extractfile(member_name)
+            if fobj is None:
+                raise FileNotFoundError(f"Archive entry not readable: {member_name}")
+            raw = fobj.read()
+    else:
+        raise ValueError(f"Unsupported direct archive read for {archive_path.suffix}")
+
+    with Image.open(io.BytesIO(raw)) as im:
+        return im.convert("RGB")
 
 
 def list_folder_images(folder: Path) -> list[Path]:
@@ -176,7 +368,7 @@ def list_folder_images(folder: Path) -> list[Path]:
 def parse_page_range(spec: str, total_pages: int) -> list[int]:
     """Parse 1-based page specs like '1, 3-5' into sorted unique 0-based indices."""
     if total_pages <= 0:
-        raise ValueError("PDF has no pages.")
+        raise ValueError("Document has no pages.")
     cleaned = spec.strip()
     if not cleaned:
         return list(range(total_pages))
@@ -212,10 +404,16 @@ def parse_page_range(spec: str, total_pages: int) -> list[int]:
     return sorted(selected)
 
 
-def default_output_path(input_path: Path, mode: str) -> Path:
+def default_output_path(
+    input_path: Path, mode: str, output_format: str = "auto"
+) -> Path:
     """Suggest a non-clobbering default output path for the given input mode."""
     if mode == "pdf":
-        return input_path.with_name(f"{input_path.stem}_colored.pdf")
+        ext = ".cbz" if output_format == "cbz" else ".pdf"
+        return input_path.with_name(f"{input_path.stem}_colored{ext}")
+    if mode == "cbz":
+        ext = ".pdf" if output_format == "pdf" else ".cbz"
+        return input_path.with_name(f"{input_path.stem}_colored{ext}")
     if mode == "image":
         return input_path.with_name(f"{input_path.stem}_colorized.png")
     if mode == "folder":
@@ -227,9 +425,17 @@ def quick_inspect_input(input_path: Path, mode: str) -> str:
     """Return a fast metadata summary without rendering a preview pixmap."""
     if mode == "pdf":
         if not input_path.is_file():
-            raise FileNotFoundError(f"PDF not found: {input_path}")
+            raise FileNotFoundError(f"File not found: {input_path}")
         with _pymupdf().open(str(input_path)) as doc:
             return f"{len(doc)} pages"
+
+    if mode == "cbz":
+        if not input_path.is_file():
+            raise FileNotFoundError(f"Archive not found: {input_path}")
+        ext = input_path.suffix.lower()
+        if ext in ZIP_ARCHIVE_EXTENSIONS | TAR_ARCHIVE_EXTENSIONS:
+            return f"{len(_list_archive_image_names(input_path))} pages"
+        return f"{input_path.suffix.lstrip('.').upper()} archive"
 
     if mode == "image":
         if not input_path.is_file():
@@ -247,14 +453,35 @@ def inspect_input(input_path: Path, mode: str) -> tuple[str, Image.Image | None]
     """Inspect input file/folder and return (summary_text, preview_pil_or_none)."""
     if mode == "pdf":
         if not input_path.is_file():
-            raise FileNotFoundError(f"PDF not found: {input_path}")
+            raise FileNotFoundError(f"File not found: {input_path}")
+        ext_label = input_path.suffix.lstrip(".").upper() or "PDF"
         pymupdf = _pymupdf()
         with pymupdf.open(str(input_path)) as doc:
             count = len(doc)
             if count == 0:
-                return "PDF · 0 pages", None
+                return f"{ext_label} · 0 pages", None
             pix = doc[0].get_pixmap(dpi=100, colorspace=pymupdf.csRGB, alpha=False)
-            return f"PDF · {count} pages", pix.pil_image()
+            return f"{ext_label} · {count} pages", pix.pil_image()
+
+    if mode == "cbz":
+        if not input_path.is_file():
+            raise FileNotFoundError(f"Archive not found: {input_path}")
+        ext = input_path.suffix.lower()
+        ext_label = ext.lstrip(".").upper() or "CBZ"
+        if ext in ZIP_ARCHIVE_EXTENSIONS | TAR_ARCHIVE_EXTENSIONS:
+            names = _list_archive_image_names(input_path)
+            if not names:
+                return f"{ext_label} · 0 pages", None
+            preview = _read_archive_member_pil(input_path, names[0])
+            return f"{ext_label} · {len(names)} pages", preview
+
+        with tempfile.TemporaryDirectory(prefix="mc_preview_") as td:
+            imgs, _ = _extract_external_archive(input_path, Path(td))
+            if not imgs:
+                return f"{ext_label} · 0 pages", None
+            with Image.open(imgs[0]) as im:
+                preview = im.convert("RGB")
+            return f"{ext_label} · {len(imgs)} pages", preview
 
     if mode == "image":
         if not input_path.is_file():
@@ -285,6 +512,43 @@ def is_complete_pdf(pdf_path: Path, expected_pages: int) -> bool:
         return False
 
 
+def is_complete_cbz(cbz_path: Path, expected_pages: int) -> bool:
+    """Return True if cbz_path exists, opens cleanly, and matches expected_pages."""
+    if expected_pages <= 0 or not cbz_path.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(cbz_path, "r") as zf:
+            count = sum(
+                1
+                for info in zf.infolist()
+                if not info.is_dir() and _is_archive_image_member(info.filename)
+            )
+            return count == expected_pages
+    except Exception:
+        return False
+
+
+def _is_nonempty_output_book(output_path: Path) -> tuple[bool, int]:
+    if not output_path.is_file():
+        return False, 0
+    if output_path.suffix.lower() == ".cbz":
+        try:
+            with zipfile.ZipFile(output_path, "r") as zf:
+                count = sum(
+                    1
+                    for info in zf.infolist()
+                    if not info.is_dir() and _is_archive_image_member(info.filename)
+                )
+                return count > 0, count
+        except Exception:
+            return False, 0
+    try:
+        with _pymupdf().open(str(output_path)) as doc:
+            return len(doc) > 0, len(doc)
+    except Exception:
+        return False, 0
+
+
 def is_complete_output(config: ColorizeConfig) -> tuple[bool, str]:
     """Return (is_complete, reason) if config's output already exists and is valid."""
     if config.input_mode == "pdf":
@@ -292,8 +556,35 @@ def is_complete_output(config: ColorizeConfig) -> tuple[bool, str]:
             return False, ""
         with _pymupdf().open(str(config.input_path)) as in_doc:
             expected = len(parse_page_range(config.page_range, len(in_doc)))
+        if config.output_path.suffix.lower() == ".cbz":
+            if is_complete_cbz(config.output_path, expected):
+                return True, f"already complete ({expected} pages)"
+            return False, ""
         if is_complete_pdf(config.output_path, expected):
             return True, f"already complete ({expected} pages)"
+        return False, ""
+
+    if config.input_mode == "cbz":
+        if not config.output_path.is_file() or not config.input_path.is_file():
+            return False, ""
+        ext = config.input_path.suffix.lower()
+        if ext in ZIP_ARCHIVE_EXTENSIONS | TAR_ARCHIVE_EXTENSIONS:
+            names = _list_archive_image_names(config.input_path)
+            if not names:
+                return False, ""
+            expected = len(parse_page_range(config.page_range, len(names)))
+            if config.output_path.suffix.lower() == ".pdf":
+                if is_complete_pdf(config.output_path, expected):
+                    return True, f"already complete ({expected} pages)"
+                return False, ""
+            if is_complete_cbz(config.output_path, expected):
+                return True, f"already complete ({expected} pages)"
+            return False, ""
+
+        # External archives (.cbr/.cb7) write atomically via temp file + os.replace.
+        ok, count = _is_nonempty_output_book(config.output_path)
+        if ok:
+            return True, f"already complete ({count} pages)"
         return False, ""
 
     if config.input_mode == "image":
@@ -611,6 +902,235 @@ class ColorizerEngine:
         out_u8 = (np.clip(res, 0.0, 1.0) * 255.0).round().astype(np.uint8)
         return Image.fromarray(out_u8, mode="RGB")
 
+    def _run_book_job(
+        self,
+        config: ColorizeConfig,
+        cancel_event: threading.Event,
+        on_event: Callable[[dict], None],
+        emit_status: Callable[[str], None],
+        started: float,
+    ) -> Path | None:
+        """Process a multi-page book/archive ('pdf' or 'cbz') into .pdf or .cbz."""
+        output_is_cbz = config.output_path.suffix.lower() == ".cbz"
+        config.output_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = config.output_path.with_name(
+            f"{config.output_path.stem}.tmp{'.cbz' if output_is_cbz else '.pdf'}"
+        )
+        comicinfo_bytes: bytes | None = None
+
+        def iter_pages() -> tuple[int, Iterator[tuple[int, Image.Image]], Callable[[], None]]:
+            if config.input_mode == "pdf":
+                pymupdf = _pymupdf()
+                in_doc = pymupdf.open(str(config.input_path))
+                try:
+                    page_indices = parse_page_range(config.page_range, len(in_doc))
+                except Exception:
+                    in_doc.close()
+                    raise
+
+                def _gen() -> Iterator[tuple[int, Image.Image]]:
+                    for page_index in page_indices:
+                        pix = in_doc[page_index].get_pixmap(
+                            dpi=config.dpi, colorspace=pymupdf.csRGB, alpha=False
+                        )
+                        yield page_index + 1, pix.pil_image()
+
+                return len(page_indices), _gen(), in_doc.close
+
+            ext = config.input_path.suffix.lower()
+            if ext in ZIP_ARCHIVE_EXTENSIONS:
+                zf = zipfile.ZipFile(config.input_path, "r")
+                try:
+                    all_names = [
+                        info.filename
+                        for info in zf.infolist()
+                        if not info.is_dir() and _is_archive_image_member(info.filename)
+                    ]
+                    all_names.sort(key=natural_sort_str_key)
+                    if not all_names:
+                        raise ValueError(f"No images found inside {config.input_path.name}")
+                    for info in zf.infolist():
+                        if not info.is_dir() and _is_comicinfo_member(info.filename):
+                            nonlocal comicinfo_bytes
+                            comicinfo_bytes = zf.read(info.filename)
+                            break
+                    page_indices = parse_page_range(config.page_range, len(all_names))
+                except Exception:
+                    zf.close()
+                    raise
+
+                def _gen() -> Iterator[tuple[int, Image.Image]]:
+                    for page_index in page_indices:
+                        with Image.open(io.BytesIO(zf.read(all_names[page_index]))) as im:
+                            yield page_index + 1, im.convert("RGB")
+
+                return len(page_indices), _gen(), zf.close
+
+            if ext in TAR_ARCHIVE_EXTENSIONS:
+                tf = tarfile.open(config.input_path, "r:*")
+                try:
+                    all_names = [
+                        m.name
+                        for m in tf.getmembers()
+                        if m.isfile() and _is_archive_image_member(m.name)
+                    ]
+                    all_names.sort(key=natural_sort_str_key)
+                    if not all_names:
+                        raise ValueError(f"No images found inside {config.input_path.name}")
+                    for m in tf.getmembers():
+                        if m.isfile() and _is_comicinfo_member(m.name):
+                            fobj = tf.extractfile(m.name)
+                            if fobj is not None:
+                                comicinfo_bytes = fobj.read()
+                            break
+                    page_indices = parse_page_range(config.page_range, len(all_names))
+                except Exception:
+                    tf.close()
+                    raise
+
+                def _gen() -> Iterator[tuple[int, Image.Image]]:
+                    for page_index in page_indices:
+                        fobj = tf.extractfile(all_names[page_index])
+                        if fobj is None:
+                            raise FileNotFoundError(all_names[page_index])
+                        with Image.open(io.BytesIO(fobj.read())) as im:
+                            yield page_index + 1, im.convert("RGB")
+
+                return len(page_indices), _gen(), tf.close
+
+            # External archive (.cbr / .cb7 / .rar / .7z)
+            tmp_extract = Path(tempfile.mkdtemp(prefix="mc_extract_"))
+            try:
+                emit_status(f"Unpacking {config.input_path.name}...")
+                imgs, c_bytes = _extract_external_archive(config.input_path, tmp_extract)
+                if not imgs:
+                    raise ValueError(f"No images found inside {config.input_path.name}")
+                comicinfo_bytes = c_bytes
+                page_indices = parse_page_range(config.page_range, len(imgs))
+            except Exception:
+                shutil.rmtree(tmp_extract, ignore_errors=True)
+                raise
+
+            def _gen() -> Iterator[tuple[int, Image.Image]]:
+                for page_index in page_indices:
+                    with Image.open(imgs[page_index]) as im:
+                        yield page_index + 1, im.convert("RGB")
+
+            return len(page_indices), _gen(), lambda: shutil.rmtree(tmp_extract, ignore_errors=True)
+
+        total, page_iter, close_src = iter_pages()
+        completed_ok = False
+        try:
+            if cancel_event.is_set():
+                on_event({"type": "cancelled", "message": "Cancelled."})
+                return None
+
+            if output_is_cbz:
+                with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_STORED) as out_zf:
+                    for idx, (page_num, orig) in enumerate(page_iter, start=1):
+                        if cancel_event.is_set():
+                            on_event(
+                                {
+                                    "type": "cancelled",
+                                    "message": f"Cancelled at page {idx} of {total}.",
+                                }
+                            )
+                            return None
+
+                        emit_status(f"Colorizing page {page_num} ({idx}/{total})...")
+                        colored = self.colorize_pil(
+                            orig, config.size, config.denoise, config.denoise_sigma
+                        )
+                        out_zf.writestr(f"page_{idx:04d}.png", _pil_to_png_bytes(colored))
+
+                        elapsed = time.monotonic() - started
+                        on_event(
+                            {
+                                "type": "preview",
+                                "original": orig,
+                                "colored": colored,
+                                "label": f"{config.input_path.name} · Page {page_num}",
+                            }
+                        )
+                        on_event(
+                            {
+                                "type": "progress",
+                                "current": idx,
+                                "total": total,
+                                "elapsed": elapsed,
+                                "message": f"Page {idx} / {total}",
+                            }
+                        )
+
+                    if comicinfo_bytes is not None:
+                        out_zf.writestr(
+                            "ComicInfo.xml",
+                            comicinfo_bytes,
+                            compress_type=zipfile.ZIP_DEFLATED,
+                        )
+                    emit_status("Saving CBZ...")
+            else:
+                pymupdf = _pymupdf()
+                with pymupdf.open() as out_doc:
+                    for idx, (page_num, orig) in enumerate(page_iter, start=1):
+                        if cancel_event.is_set():
+                            on_event(
+                                {
+                                    "type": "cancelled",
+                                    "message": f"Cancelled at page {idx} of {total}.",
+                                }
+                            )
+                            return None
+
+                        emit_status(f"Colorizing page {page_num} ({idx}/{total})...")
+                        colored = self.colorize_pil(
+                            orig, config.size, config.denoise, config.denoise_sigma
+                        )
+                        png_bytes = _pil_to_png_bytes(colored)
+                        out_page = out_doc.new_page(
+                            width=colored.width, height=colored.height
+                        )
+                        out_page.insert_image(out_page.rect, stream=png_bytes)
+
+                        elapsed = time.monotonic() - started
+                        on_event(
+                            {
+                                "type": "preview",
+                                "original": orig,
+                                "colored": colored,
+                                "label": f"{config.input_path.name} · Page {page_num}",
+                            }
+                        )
+                        on_event(
+                            {
+                                "type": "progress",
+                                "current": idx,
+                                "total": total,
+                                "elapsed": elapsed,
+                                "message": f"Page {idx} / {total}",
+                            }
+                        )
+
+                    emit_status("Saving PDF...")
+                    out_doc.save(str(tmp_out), deflate=True, garbage=3)
+
+            os.replace(tmp_out, config.output_path)
+            completed_ok = True
+        finally:
+            close_src()
+            if not completed_ok and tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+
+        fmt_label = "CBZ" if output_is_cbz else "PDF"
+        on_event(
+            {
+                "type": "done",
+                "output_path": config.output_path,
+                "message": f"Saved {total}-page {fmt_label} to {config.output_path.name}",
+            }
+        )
+        return config.output_path
+
     def run_job(
         self,
         config: ColorizeConfig,
@@ -624,7 +1144,7 @@ class ColorizerEngine:
         if not config.input_path.exists():
             raise FileNotFoundError(f"Input path not found: {config.input_path}")
 
-        if config.input_mode in ("pdf", "image"):
+        if config.input_mode in ("pdf", "cbz", "image"):
             if config.input_path.resolve() == config.output_path.resolve():
                 raise ValueError("Output path cannot overwrite the input file.")
 
@@ -673,77 +1193,10 @@ class ColorizerEngine:
             )
             return config.output_path
 
-        if config.input_mode == "pdf":
-            pymupdf = _pymupdf()
-            with pymupdf.open(str(config.input_path)) as in_doc:
-                page_indices = parse_page_range(config.page_range, len(in_doc))
-                total = len(page_indices)
-                config.output_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_pdf = config.output_path.with_name(f"{config.output_path.stem}.tmp.pdf")
-
-                try:
-                    with pymupdf.open() as out_doc:
-                        for idx, page_index in enumerate(page_indices, start=1):
-                            if cancel_event.is_set():
-                                on_event(
-                                    {
-                                        "type": "cancelled",
-                                        "message": f"Cancelled at page {idx} of {total}.",
-                                    }
-                                )
-                                return None
-
-                            emit_status(
-                                f"Colorizing page {page_index + 1} ({idx}/{total})..."
-                            )
-                            pix = in_doc[page_index].get_pixmap(
-                                dpi=config.dpi, colorspace=pymupdf.csRGB, alpha=False
-                            )
-                            orig = pix.pil_image()
-                            colored = self.colorize_pil(
-                                orig, config.size, config.denoise, config.denoise_sigma
-                            )
-                            png_bytes = _pil_to_png_bytes(colored)
-                            out_page = out_doc.new_page(
-                                width=colored.width, height=colored.height
-                            )
-                            out_page.insert_image(out_page.rect, stream=png_bytes)
-
-                            elapsed = time.monotonic() - started
-                            on_event(
-                                {
-                                    "type": "preview",
-                                    "original": orig,
-                                    "colored": colored,
-                                    "label": f"{config.input_path.name} · Page {page_index + 1}",
-                                }
-                            )
-                            on_event(
-                                {
-                                    "type": "progress",
-                                    "current": idx,
-                                    "total": total,
-                                    "elapsed": elapsed,
-                                    "message": f"Page {idx} / {total}",
-                                }
-                            )
-
-                        emit_status("Saving PDF...")
-                        out_doc.save(str(tmp_pdf), deflate=True, garbage=3)
-                    os.replace(tmp_pdf, config.output_path)
-                except Exception:
-                    if tmp_pdf.exists():
-                        tmp_pdf.unlink(missing_ok=True)
-                    raise
-
-            on_event(
-                {
-                    "type": "done",
-                    "output_path": config.output_path,
-                    "message": f"Saved {total}-page PDF to {config.output_path.name}",
-                }
+        if config.input_mode in ("pdf", "cbz"):
+            return self._run_book_job(
+                config, cancel_event, on_event, emit_status, started
             )
-            return config.output_path
 
         if config.input_mode == "folder":
             images = list_folder_images(config.input_path)
